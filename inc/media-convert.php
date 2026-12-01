@@ -306,11 +306,99 @@ function cb_hts_js_2026_convert_media_ajax() {
 		array(
 			'results' => $results,
 			'after'   => $after,
-			'done'    => count( $ids ) < 3,
+			'done'     => count( $ids ) < 3,
+			'progress' => count( $ids ),
 		)
 	);
 }
 add_action( 'wp_ajax_cb_hts_js_2026_convert_media', 'cb_hts_js_2026_convert_media_ajax' );
+
+/**
+ * Leftover JPEG/PNG files sitting next to a converted attachment's WebP.
+ *
+ * Finds "<stem>.jpg|jpeg|png", "<stem>-scaled.*" and "<stem>-WxH.*" (and the
+ * scaled variants) in the WebP's folder. Never returns a file that is itself
+ * some attachment's main file.
+ *
+ * @param int $id Attachment ID (image/webp).
+ * @return string[] Absolute paths.
+ */
+function cb_hts_js_2026_convert_media_leftovers( $id ) {
+	global $wpdb;
+
+	$file = get_attached_file( $id );
+	if ( ! $file || ! preg_match( '/\.webp$/i', $file ) || ! file_exists( $file ) ) {
+		return array();
+	}
+
+	$dir  = dirname( $file );
+	$stem = preg_replace( '/\.webp$/i', '', basename( $file ) );
+	$re   = '/^' . preg_quote( $stem, '/' ) . '(-scaled)?(-\d+x\d+)?\.(jpe?g|png)$/i';
+
+	$found = array();
+	foreach ( (array) scandir( $dir ) as $name ) {
+		if ( ! preg_match( $re, $name ) ) {
+			continue;
+		}
+		$abs = $dir . '/' . $name;
+		$rel = cb_hts_js_2026_convert_media_rel( $abs );
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery
+		$in_use = $wpdb->get_var( $wpdb->prepare( "SELECT post_id FROM {$wpdb->postmeta} WHERE meta_key = '_wp_attached_file' AND meta_value = %s LIMIT 1", $rel ) );
+		if ( ! $in_use && is_file( $abs ) ) {
+			$found[] = $abs;
+		}
+	}
+	return $found;
+}
+
+/**
+ * AJAX: remove (or list) leftover originals for the next batch of WebP attachments.
+ *
+ * @return void
+ */
+function cb_hts_js_2026_convert_media_cleanup_ajax() {
+	check_ajax_referer( 'cb_hts_js_2026_convert_media' );
+	if ( ! current_user_can( 'manage_options' ) ) {
+		wp_send_json_error( 'Not allowed.', 403 );
+	}
+
+	global $wpdb;
+	// phpcs:disable WordPress.Security.NonceVerification -- verified above.
+	$after = isset( $_POST['after'] ) ? absint( $_POST['after'] ) : 0;
+	$dry   = ! empty( $_POST['dry'] ) && '0' !== $_POST['dry'];
+	// phpcs:enable
+
+	// phpcs:ignore WordPress.DB.DirectDatabaseQuery
+	$ids = array_map( 'intval', $wpdb->get_col( $wpdb->prepare( "SELECT ID FROM {$wpdb->posts} WHERE post_type = 'attachment' AND post_mime_type = 'image/webp' AND ID > %d ORDER BY ID ASC LIMIT 20", $after ) ) );
+
+	$results = array();
+	foreach ( $ids as $id ) {
+		$after = $id;
+		foreach ( cb_hts_js_2026_convert_media_leftovers( $id ) as $abs ) {
+			$bytes = filesize( $abs );
+			if ( ! $dry ) {
+				wp_delete_file( $abs );
+			}
+			$results[] = array(
+				'id'      => $id,
+				'title'   => cb_hts_js_2026_convert_media_rel( $abs ),
+				'status'  => 'converted',
+				'message' => $dry ? 'would delete' : 'deleted',
+				'saved'   => $bytes,
+			);
+		}
+	}
+
+	wp_send_json_success(
+		array(
+			'results'  => $results,
+			'after'    => $after,
+			'done'     => count( $ids ) < 20,
+			'progress' => count( $ids ),
+		)
+	);
+}
+add_action( 'wp_ajax_cb_hts_js_2026_convert_media_cleanup', 'cb_hts_js_2026_convert_media_cleanup_ajax' );
 
 /**
  * Register the Tools page.
@@ -346,48 +434,75 @@ function cb_hts_js_2026_convert_media_page() {
 			<label><input type="checkbox" id="cb-cm-dry" checked> Dry run (change nothing, just report)</label><br>
 			<label><input type="checkbox" id="cb-cm-delete"> Delete the original JPEG/PNG files after converting (cannot be undone, and only possible on the run that converts them)</label>
 		</p>
-		<p><button type="button" class="button button-primary" id="cb-cm-start">Start</button> <span id="cb-cm-status" style="margin-left:1em"></span></p>
-		<progress id="cb-cm-bar" value="0" max="<?php echo esc_attr( $total ); ?>" style="width:100%;max-width:40rem;display:none"></progress>
+		<p><button type="button" class="button button-primary" id="cb-cm-start">Start conversion</button></p>
+
+		<h2>Already converted without deleting the originals?</h2>
+		<p>If you ran the conversion without "Delete originals", the old JPEG/PNG files (and their old sizes) are still in <code>uploads/</code>, unused. This finds them next to each converted image's WebP and removes them. It never touches a file that is itself a Media Library item's main file.</p>
+		<p><label><input type="checkbox" id="cb-cm-cleandry" checked> Dry run (list the files, delete nothing)</label></p>
+		<p><button type="button" class="button" id="cb-cm-clean">Remove leftover originals</button></p>
+
+		<p id="cb-cm-status"></p>
+		<progress id="cb-cm-bar" value="0" max="1" style="width:100%;max-width:40rem;display:none"></progress>
 		<pre id="cb-cm-log" style="max-height:24rem;overflow:auto;background:#fff;border:1px solid #c3c4c7;padding:8px;display:none"></pre>
 		<script>
 		(function () {
 			var ajax = <?php echo wp_json_encode( admin_url( 'admin-ajax.php' ) ); ?>;
 			var nonce = <?php echo wp_json_encode( wp_create_nonce( 'cb_hts_js_2026_convert_media' ) ); ?>;
-			var btn = document.getElementById('cb-cm-start');
+			var total = <?php echo (int) $total; ?>;
+			var btns = [document.getElementById('cb-cm-start'), document.getElementById('cb-cm-clean')];
 			var bar = document.getElementById('cb-cm-bar');
 			var log = document.getElementById('cb-cm-log');
 			var status = document.getElementById('cb-cm-status');
 			var fmt = function (b) { return b > 1048576 ? (b / 1048576).toFixed(1) + ' MB' : Math.round(b / 1024) + ' KB'; };
-			btn.addEventListener('click', function () {
-				var dry = document.getElementById('cb-cm-dry').checked;
-				var del = document.getElementById('cb-cm-delete').checked;
-				if (!dry && !confirm('Convert all images now' + (del ? ' and DELETE the originals' : '') + '? Make sure you have a backup.')) { return; }
-				btn.disabled = true; bar.style.display = ''; log.style.display = ''; log.textContent = ''; bar.value = 0;
-				var done = 0, converted = 0, skipped = 0, saved = 0;
+
+			function run(action, params, verbs) {
+				btns.forEach(function (b) { b.disabled = true; });
+				bar.style.display = ''; log.style.display = ''; log.textContent = ''; bar.value = 0;
+				bar.max = verbs.max || 1;
+				var seen = 0, hit = 0, skipped = 0, saved = 0;
 				var step = function (after) {
-					var body = new URLSearchParams({ action: 'cb_hts_js_2026_convert_media', _ajax_nonce: nonce, after: after, dry: dry ? 1 : 0, delete: del ? 1 : 0 });
+					var body = new URLSearchParams(Object.assign({ action: action, _ajax_nonce: nonce, after: after }, params));
 					fetch(ajax, { method: 'POST', body: body, credentials: 'same-origin' })
 						.then(function (r) { return r.json(); })
 						.then(function (res) {
 							if (!res.success) { throw new Error(res.data || 'Request failed'); }
 							res.data.results.forEach(function (r) {
-								done++;
-								if (r.status === 'converted') { converted++; saved += r.saved; } else { skipped++; }
-								log.textContent += '#' + r.id + ' ' + r.title + ' — ' + r.message + (r.status === 'converted' ? ' (' + fmt(r.saved) + ' saved)' : '') + '\n';
+								if (r.status === 'converted') { hit++; saved += r.saved; } else { skipped++; }
+								log.textContent += (verbs.showId ? '#' + r.id + ' ' : '') + r.title + ' — ' + r.message + (r.status === 'converted' ? ' (' + fmt(r.saved) + ')' : '') + '\n';
 							});
-							bar.value = done;
-							status.textContent = done + ' processed';
+							seen += res.data.progress;
+							bar.value = seen;
+							status.textContent = seen + ' checked';
 							log.scrollTop = log.scrollHeight;
 							if (res.data.done) {
-								status.textContent = (dry ? 'Dry run complete: would convert ' : 'Done: converted ') + converted + ', skipped ' + skipped + ', ' + fmt(saved) + ' saved.';
-								btn.disabled = false;
+								status.textContent = verbs.summary(hit, skipped, saved);
+								btns.forEach(function (b) { b.disabled = false; });
 							} else {
 								step(res.data.after);
 							}
 						})
-						.catch(function (e) { status.textContent = 'Stopped: ' + e.message + ' — safe to re-run.'; btn.disabled = false; });
+						.catch(function (e) { status.textContent = 'Stopped: ' + e.message + ' — safe to re-run.'; btns.forEach(function (b) { b.disabled = false; }); });
 				};
 				step(0);
+			}
+
+			btns[0].addEventListener('click', function () {
+				var dry = document.getElementById('cb-cm-dry').checked;
+				var del = document.getElementById('cb-cm-delete').checked;
+				if (!dry && !confirm('Convert all images now' + (del ? ' and DELETE the originals' : '') + '? Make sure you have a backup.')) { return; }
+				run('cb_hts_js_2026_convert_media', { dry: dry ? 1 : 0, delete: del ? 1 : 0 }, {
+					max: total, showId: true,
+					summary: function (c, s, b) { return (dry ? 'Dry run complete: would convert ' : 'Done: converted ') + c + ', skipped ' + s + ', ' + fmt(b) + ' saved.'; }
+				});
+			});
+
+			btns[1].addEventListener('click', function () {
+				var dry = document.getElementById('cb-cm-cleandry').checked;
+				if (!dry && !confirm('Permanently delete the leftover JPEG/PNG originals? This cannot be undone.')) { return; }
+				run('cb_hts_js_2026_convert_media_cleanup', { dry: dry ? 1 : 0 }, {
+					max: <?php echo (int) ( wp_count_attachments( 'image/webp' )->{'image/webp'} ?? 0 ); ?>, showId: false,
+					summary: function (c, s, b) { return (dry ? 'Dry run complete: ' + c + ' file(s) would be deleted, ' : 'Done: ' + c + ' file(s) deleted, ') + fmt(b) + ' freed.'; }
+				});
 			});
 		})();
 		</script>
