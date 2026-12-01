@@ -31,6 +31,8 @@ require_once CB_HTS_JS_2026_DIR . '/inc/social-icons.php';
 require_once CB_HTS_JS_2026_DIR . '/inc/head-tags.php';
 require_once CB_HTS_JS_2026_DIR . '/inc/block-usage.php';
 require_once CB_HTS_JS_2026_DIR . '/inc/utilities.php';
+require_once CB_HTS_JS_2026_DIR . '/inc/media.php';
+require_once CB_HTS_JS_2026_DIR . '/inc/media-convert.php';
 require_once CB_HTS_JS_2026_DIR . '/inc/posttypes.php';
 require_once CB_HTS_JS_2026_DIR . '/inc/product-meta.php';
 require_once CB_HTS_JS_2026_DIR . '/inc/project-meta.php';
